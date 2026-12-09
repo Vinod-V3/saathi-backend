@@ -137,6 +137,7 @@ def upsert_elevate_profile(user_data):
         "reroute_url": os.getenv('SSO_REROUTE_URL'),
         "name": user_data.get('name'),
         "ums_profile": {
+            "name": user_data.get('name'),
             "designation": user_data['designation'],
             "org_associated": user_data['school_name'],
             "district": user_data['district'],

@@ -356,6 +356,11 @@ else:
 AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
 AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
 
+
+# MIPs one chat may hold when its bot sets no valid other_params.mip.max_per_chat
+# (chatbot/services/mip/creation.py, get_max_per_chat). Default 1, also when empty; never less than 1.
+MIP_DEFAULT_MAX_PER_CHAT = max(int((os.getenv('MIP_DEFAULT_MAX_PER_CHAT') or '').strip() or 1), 1)
+
 SPECTACULAR_SETTINGS = {
     'TITLE': 'Your Project API',
     'DESCRIPTION': 'Your project description',
@@ -483,3 +488,9 @@ LOG_VIEWER_PATTERNS = ["INFO", "DEBUG", "WARNING", "ERROR", "CRITICAL"]
 LOG_VIEWER_FILE_LIST_TITLE = "Application Logs"
 
 CRONJOBS = []
+
+# T28: web search sent as a raw tool. A bot's other_params.web_search overrides these.
+WEB_SEARCH_MAX_USES_PER_TURN = int(os.getenv('WEB_SEARCH_MAX_USES_PER_TURN', '2'))
+WEB_SEARCH_COUNTRY = os.getenv('WEB_SEARCH_COUNTRY', 'IN')
+WEB_SEARCH_TIMEZONE = os.getenv('WEB_SEARCH_TIMEZONE', 'Asia/Kolkata')
+WEB_SEARCH_ENGINE_OPENROUTER = os.getenv('WEB_SEARCH_ENGINE_OPENROUTER', 'native')

@@ -37,64 +37,75 @@ def _translate_chips(extra_content, voice_provider, route):
     return extra_content
 
 
+def _needs_translation(route, accumulated_message):
+    return route != 'en' and accumulated_message and accumulated_message != ''
+
+
+def translate_bot_message(accumulated_message, route, company_bot, extra_content=None,
+                          is_bot_vernacular_message=False):
+    """
+    The translated text of a bot message and its extra_content with the quick-reply chips translated.
+    Returns (None, extra_content) when there is nothing to translate (English or an empty message).
+    Split from translate_and_send_message so a caller can save the translated message before sending it.
+    """
+    if not _needs_translation(route, accumulated_message):
+        return None, extra_content
+
+    logger.info("target_language_code: %s", route)
+
+    if is_bot_vernacular_message:
+        # Message is already in the target language — skip translation entirely.
+        translated_messages = accumulated_message
+        voice_provider = None
+    else:
+        voice_provider = Voice.objects.filter(
+            company_bot=company_bot, type=VoiceType.TextToText, language=route
+        ).first()
+
+        response = text_translate_provider(
+            voice_provider=voice_provider, message_body=accumulated_message, target_language=route,
+            source_language='en'
+        )
+        if response.get('status') == 200:
+            translated_messages = response.get('content')
+        else:
+            translated_messages = accumulated_message
+
+    return translated_messages, _translate_chips(extra_content, voice_provider, route)
+
+
+def send_bot_message(current_channel_name, message, finish_reason, current_step_number, extra_content=None):
+    """Send a bot message, as it is, to the chat's WebSocket channel."""
+    async_to_sync(channel_layer.send)(
+        current_channel_name,
+        {
+            "type": "chat.message",
+            "text": {
+                "msg": message,
+                "source": "bot",
+                "finish_reason": finish_reason,
+                "step": current_step_number,
+                "extra_content": extra_content
+            },
+        },
+    )
+
+
 def translate_and_send_message(
         accumulated_message, current_channel_name, current_step_number, finish_reason, route, company_bot,
         extra_content=None, is_bot_vernacular_message=False
 ):
 
-    if route != 'en' and accumulated_message and accumulated_message!= '':
-        logger.info("target_language_code: %s", route)
-
-        if is_bot_vernacular_message:
-            # Message is already in the target language — skip translation entirely.
-            translated_messages = accumulated_message
-            voice_provider = None
-        else:
-            voice_provider = Voice.objects.filter(
-                company_bot=company_bot, type=VoiceType.TextToText, language=route
-            ).first()
-
-            response = text_translate_provider(
-                voice_provider=voice_provider, message_body=accumulated_message, target_language=route,
-                source_language='en'
-            )
-            if response.get('status') == 200:
-                translated_messages = response.get('content')
-            else:
-                translated_messages = accumulated_message
-
-        extra_content = _translate_chips(extra_content, voice_provider, route)
-
-        async_to_sync(channel_layer.send)(
-            current_channel_name,
-            {
-                "type": "chat.message",
-                "text": {
-                    "msg": translated_messages,
-                    "source": "bot",
-                    "finish_reason": finish_reason,
-                    "step": current_step_number,
-                    "extra_content": extra_content
-                },
-            },
+    if _needs_translation(route, accumulated_message):
+        translated_messages, extra_content = translate_bot_message(
+            accumulated_message, route, company_bot, extra_content, is_bot_vernacular_message
         )
+        send_bot_message(current_channel_name, translated_messages, finish_reason, current_step_number, extra_content)
         logger.info(f"Translated message: %s", translated_messages)
         return translated_messages
     else:
         logger.info(f"Sending  accumulated_message: %s", accumulated_message)
-        async_to_sync(channel_layer.send)(
-            current_channel_name,
-            {
-                "type": "chat.message",
-                "text": {
-                    "msg": accumulated_message,
-                    "source": "bot",
-                    "finish_reason": finish_reason,
-                    "step": current_step_number,
-                    "extra_content": extra_content
-                },
-            },
-        )
+        send_bot_message(current_channel_name, accumulated_message, finish_reason, current_step_number, extra_content)
         return None
 
 def get_language_code_from_route(route):

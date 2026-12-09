@@ -1,4 +1,5 @@
 from chatbot.models import CompanyChat, Profile, CompanyBot, ChatSession, BotVernacular
+from chatbot.services.session_ownership import is_session_owner
 import logging
 
 logger = logging.getLogger('django')
@@ -8,19 +9,40 @@ class BaseChatService:
     """Common service for shared database operations and utilities"""
 
     @staticmethod
-    def get_session_data(session_id, profile_id, bot_route):
-        """Retrieve common session data"""
-        company_chats = CompanyChat.objects.filter(session=session_id).order_by('created_at')
+    def get_session_data(session_id, profile_id, bot_route, company_bot_id=None):
+        """
+        Retrieve common session data. When the chat belongs to another profile, returns
+        forbidden=True with no chat and no chat history.
+
+        `company_bot_id` is the bot the WebSocket authenticate checked for this chat. It is used
+        as is: a route is unique per company only, and Elevate profiles have no company, so
+        looking the route up again can match another company's bot. The lookup by `bot_route`
+        is only for tasks queued without it.
+        """
         chat_session = ChatSession.objects.filter(session=session_id).first()
         profile = Profile.objects.filter(id=profile_id).first()
 
-        if profile and profile.company_id:
+        if company_bot_id:
+            company_bot = CompanyBot.objects.get(pk=company_bot_id)
+        elif profile and profile.company_id:
             company_bot = CompanyBot.objects.get(company=profile.company, route=bot_route)
         else:
             company_bot = CompanyBot.objects.get(route=bot_route)
 
+        if chat_session and not is_session_owner(chat_session, profile):
+            logger.warning('[get_session_data] profile %s does not own chat %s (owner profile %s); refused',
+                           profile_id, session_id, chat_session.profile_id)
+            return {
+                'forbidden': True,
+                'company_chats': CompanyChat.objects.none(),
+                'chat_session': None,
+                'profile': profile,
+                'company_bot': company_bot
+            }
+
         return {
-            'company_chats': company_chats,
+            'forbidden': False,
+            'company_chats': CompanyChat.objects.filter(session=session_id).order_by('created_at'),
             'chat_session': chat_session,
             'profile': profile,
             'company_bot': company_bot

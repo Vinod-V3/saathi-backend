@@ -1,9 +1,28 @@
 import tablib
+from django.core.exceptions import PermissionDenied
 from django.http import HttpResponse, HttpResponseRedirect
 from django.utils.http import urlencode
 from django.urls import path
 from django.utils.timezone import localtime
 from django.contrib import admin
+from openpyxl.cell.cell import TYPE_ERROR, TYPE_FORMULA, TYPE_STRING
+from tablib.formats._xlsx import XLSXFormat
+
+
+class _TextOnlyXLSXFormat(XLSXFormat):
+    """
+    tablib's XLSX export, except text that openpyxl would store as a formula ('=...') or an
+    error code ('#N/A') stays text, so chat or LLM text never runs when the file is opened.
+    The cell's value is unchanged; only its type is set back to text.
+    """
+
+    @classmethod
+    def dset_sheet(cls, dataset, ws, freeze_panes=True, escape=False):
+        super().dset_sheet(dataset, ws, freeze_panes=freeze_panes, escape=False)
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type in (TYPE_FORMULA, TYPE_ERROR):
+                    cell.data_type = TYPE_STRING
 
 
 class ExportAllFieldsMixin:
@@ -28,6 +47,11 @@ class ExportAllFieldsMixin:
         return custom_urls + urls
 
     def export_all_view(self, request):
+        # admin_view() only checks is_staff, so require the same permission as the list
+        # page the "Export selected records" action runs from. get_queryset() below
+        # still limits the rows (e.g. a moderator gets only their company's rows).
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
 
         ids = request.GET.get("ids", "")
         selected_ids = ids.split(",") if ids else []
@@ -64,7 +88,7 @@ class ExportAllFieldsMixin:
             dataset.append(row)
 
         response = HttpResponse(
-            dataset.export("xlsx"),
+            _TextOnlyXLSXFormat.export_set(dataset),
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 

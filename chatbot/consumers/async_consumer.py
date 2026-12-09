@@ -4,7 +4,11 @@ import os
 from django.conf import settings
 from django.db import transaction
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
+from chatbot.constants.constants import WS_EVENT_BOT_NOT_AVAILABLE, WS_EVENT_SESSION_FORBIDDEN
+from chatbot.constants.messages import WS_MSG_BOT_NOT_AVAILABLE, WS_MSG_SESSION_FORBIDDEN
 from chatbot.consumers.async_base_consumer import AsyncBaseConsumer
+from chatbot.services.chat_bot_access import chat_bots
+from chatbot.services.session_ownership import is_session_owner
 from chatbot.models import ChatStatus, ChatSession, Profile, CompanyBot, Voice, VoiceType, CompanyChat, \
     TextConversionType, CompanyBotTypeChoices
 from chatbot.celery_tasks.flow_tasks import get_flow_response
@@ -18,6 +22,19 @@ from chatbot.utils.transliterate_utils import transliterate_text
 import jwt
 
 logger = logging.getLogger('django')
+
+SECRET_FRAME_KEYS = {'access_token', 'token', 'password'}
+
+
+def _mask_secrets(value):
+    """Copy of a websocket frame with secret values replaced, for logging (T35)."""
+    if isinstance(value, dict):
+        return {k: '***' if k in SECRET_FRAME_KEYS else _mask_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_secrets(v) for v in value]
+    return value
+
+
 PUBLIC_KEY = os.getenv("JWT_PUBLIC_KEY")
 
 
@@ -56,13 +73,24 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
     async def receive(self, text_data):
         self.last_activity = asyncio.get_running_loop().time()
         try:
-            logger.info(f"Received text data via common websocket: {text_data}")
-            text_data_json = json.loads(text_data)
+            try:
+                text_data_json = json.loads(text_data)
+            except ValueError:
+                logger.info('Received non-JSON text data via common websocket: %s chars', len(text_data))
+                raise
+            logger.info('Received text data via common websocket: %s',
+                        json.dumps(_mask_secrets(text_data_json), ensure_ascii=False))
             message_type = text_data_json.get('type', None)
             company_chat_status = None
             if message_type == 'authenticate':
-                self.session_id = text_data_json.get('sessionid')
-                self.profile_id = text_data_json.get('profileid')
+                # The chat and profile are only taken on once Elevate accepted the token and the
+                # chat is known to belong to that profile. Until then the socket stays
+                # unauthenticated, so a failed or foreign authenticate (also a second one on an
+                # open socket) can't send messages into a chat or touch one on disconnect.
+                # The client's profileid is not used: the profile comes from Elevate.
+                self.session_id = None
+                self.profile_id = None
+                session_id = text_data_json.get('sessionid')
                 self.route = text_data_json.get('route')
                 self.bot_route = text_data_json.get('bot_route')
                 self.flow_name = text_data_json.get('flow_name')
@@ -110,19 +138,44 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                 profile = await self.get_profile(self.profile_id)
                 logger.info(
                     'channel_name: %s, session_id: %s, profile_id: %s, route: %s',
-                    self.channel_name, self.session_id, self.profile_id, self.route
+                    self.channel_name, session_id, self.profile_id, self.route
                 )
 
+                # Only the main bot of an active flow: helper bots the backend calls itself
+                # (title, MIP summary, MIP check-in writer) are not chat bots.
                 self.company_bot = await self.get_company_bot(profile, self.bot_route)
+                if self.company_bot is None:
+                    logger.warning(
+                        '[authenticate] bot_route %r is not a chat bot (profile_id=%s) — closing connection',
+                        self.bot_route, self.profile_id
+                    )
+                    await self.send(text_data=json.dumps({
+                        "msg": WS_MSG_BOT_NOT_AVAILABLE,
+                        "source": "system",
+                        "error": True,
+                        "event": WS_EVENT_BOT_NOT_AVAILABLE
+                    }))
+                    await self.close()
+                    return
 
-                # Create chat session asynchronously
-                _, session_created = await self.create_chat_session(
-                    self.session_id, profile, self.company_bot, self.ip_address, user_id
+                # Create chat session asynchronously (None: the chat belongs to someone else)
+                chat_session, session_created = await self.create_chat_session(
+                    session_id, profile, self.company_bot, self.ip_address, user_id
                 )
+                if chat_session is None:
+                    await self.send(text_data=json.dumps({
+                        "msg": WS_MSG_SESSION_FORBIDDEN,
+                        "source": "system",
+                        "error": True,
+                        "event": WS_EVENT_SESSION_FORBIDDEN
+                    }))
+                    await self.close()
+                    return
+                self.session_id = session_id
 
                 if not session_created:
                     company_chat_status = await self.determine_company_chat_status_async(
-                        session_id=self.session_id, profile_id=self.profile_id, route=self.bot_route
+                        session_id=self.session_id, company_bot=self.company_bot
                     )
                     await self.update_session_status(chat_status=company_chat_status)
             else:
@@ -144,7 +197,7 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                     )
                     return
                 company_chat_status = await self.determine_company_chat_status_async(
-                    session_id=self.session_id, profile_id=self.profile_id, route=self.bot_route
+                    session_id=self.session_id, company_bot=self.company_bot
                 )
                 await self.channel_layer.send(
                     self.channel_name,
@@ -195,11 +248,12 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
             )
 
             if message_type != 'authenticate':
-                # Start the Celery task but don't wait for it
+                # Start the Celery task but don't wait for it. It gets the bot authenticate
+                # checked, not just its route: a route is not unique across companies.
                 get_flow_response.delay(
                     self.channel_name, self.session_id, self.profile_id, self.route,
                     'common', self.bot_route, access_token=self.access_token,
-                    ums_profile=self.ums_profile
+                    ums_profile=self.ums_profile, company_bot_id=self.company_bot.id
                 )
 
         except Exception as e:
@@ -245,13 +299,32 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
 
     @database_sync_to_async
     def get_company_bot(self, profile, route):
-        if profile and profile.company_id:
-            return CompanyBot.objects.get(company=profile.company, route=route)
-        else:
-            return CompanyBot.objects.get(route=route)
+        """
+        The chat bot at `route`, or None when no such bot is the main bot of an active flow, or
+        when the route alone matches more than one (routes are unique per company only, and
+        Elevate profiles have no company). The rest of the socket's turns use this bot; the
+        route is not looked up again.
+        """
+        bots = chat_bots()
+        try:
+            if profile and profile.company_id:
+                return bots.get(company=profile.company, route=route)
+            return bots.get(route=route)
+        except CompanyBot.DoesNotExist:
+            return None
+        except CompanyBot.MultipleObjectsReturned:
+            logger.warning(
+                '[authenticate] bot_route %r is a chat bot of more than one company and profile %s '
+                'has no company; refused', route, getattr(profile, 'pk', None)
+            )
+            return None
 
     @database_sync_to_async
     def create_chat_session(self, session_id, profile, company_bot, ip_address, user_id):
+        """
+        Get or create the chat for `profile`. Returns (chat_session, created), or (None, False)
+        when the session ID belongs to another user's chat; that chat is then not changed.
+        """
         step_number = 1
         if profile and profile.first_name and profile.first_name != '':
             try:
@@ -282,6 +355,18 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
             # pending text-conversion override).
             with transaction.atomic():
                 cs = ChatSession.objects.select_for_update().get(pk=cs.pk)
+                if not is_session_owner(cs, profile):
+                    logger.warning(
+                        '[authenticate] profile %s does not own chat %s (owner profile %s); refused',
+                        getattr(profile, 'pk', None), session_id, cs.profile_id
+                    )
+                    return None, False
+                update_fields = ["language", "other_params"]
+                if cs.profile_id is None:
+                    # Legacy chat without a profile, owned through its user_id: link it to the profile.
+                    cs.profile = profile
+                    update_fields.append("profile")
+
                 if cs.language != self.route:
                     cs.language = self.route
 
@@ -290,7 +375,7 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
 
                 cs.other_params = other_params
 
-                cs.save(update_fields=["language", "other_params"])
+                cs.save(update_fields=update_fields)
         else:
             cs.other_params = {"ip_address": ip_address}
             cs.save(update_fields=["other_params"])

@@ -39,6 +39,8 @@ nav:
           - Translation Layer: apps/chatbot/chatbot_translate.md
           - Models: apps/chatbot/models.md
           - Views: apps/chatbot/views.md
+          - Release Notes:
+              - "1.5.0": apps/chatbot/release_doc/release_1.5.0.md
 
 
   - Backend:
@@ -53,3 +55,7 @@ nav:
             - Developer Guide: integrations/vector_db/qdrant/developer_guide.md
             - System Architecture: integrations/vector_db/qdrant/system_architecture.md
             - Testing Guide: integrations/vector_db/qdrant/testing_guide.md
+
+markdown_extensions:
+  - md_in_html
+  - pymdownx.superfences

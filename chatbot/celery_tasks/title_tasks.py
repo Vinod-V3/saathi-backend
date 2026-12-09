@@ -1,51 +1,17 @@
 from celery import shared_task
-from django.db import transaction
+from chatbot.constants.constants import LLM_ROLE_ASSISTANT
 from chatbot.models import ChatSession, CompanyChat, Voice, VoiceType
 from chatbot.models.company_models import Flow
-from chatbot.llm_models.llm_gateway import call_llm_gateway, build_gateway_params, get_effective_provider_model
+from chatbot.llm_models.llm_gateway import (
+    build_call_metadata, build_gateway_params, call_llm_gateway, get_effective_provider_model,
+)
 from chatbot.utils.chat_utils import get_guided_chat
 from chatbot.utils.audio_provider_utils import text_translate_provider
+from chatbot.utils.usage_utils import track_session_usage
 import json_repair
 import logging
 
 logger = logging.getLogger('django')
-
-
-def _track_usage(session_id, response):
-    try:
-        usage = response.get('usage', {}) or {}
-        cost = response.get('cost', {}) or {}
-        usage_cost = {
-            'input_tokens': usage.get('input_tokens', 0) or 0,
-            'output_tokens': usage.get('output_tokens', 0) or 0,
-            'total_tokens': usage.get('total_tokens', 0) or 0,
-            'cache_read_tokens': usage.get('input_tokens_cache_read', 0) or 0,
-            'cache_write_tokens': usage.get('input_tokens_cache_write', 0) or 0,
-            'cost_usd': cost.get('computed_usd', 0) or 0,
-        }
-        if not any(usage_cost.values()):
-            return
-        # Locked so this read-modify-write of other_params can't race with the other
-        # other_params writers on this model (see BaseResponseHandler._update_session_usage).
-        with transaction.atomic():
-            session = ChatSession.objects.select_for_update().get(session=session_id)
-            other_params = session.other_params or {}
-            totals = other_params.get('usage', {})
-            logger.info("[usage] title call session %s before update: %s | this call: %s", session_id, totals, usage_cost)
-            totals['total_input_tokens'] = totals.get('total_input_tokens', 0) + usage_cost['input_tokens']
-            totals['total_output_tokens'] = totals.get('total_output_tokens', 0) + usage_cost['output_tokens']
-            totals['total_tokens'] = totals.get('total_tokens', 0) + usage_cost['total_tokens']
-            totals['total_cache_read_tokens'] = totals.get('total_cache_read_tokens', 0) + usage_cost['cache_read_tokens']
-            totals['total_cache_write_tokens'] = (
-                totals.get('total_cache_write_tokens', 0) + usage_cost['cache_write_tokens']
-            )
-            totals['total_cost_usd'] = round(totals.get('total_cost_usd', 0) + usage_cost['cost_usd'], 6)
-            other_params['usage'] = totals
-            session.other_params = other_params
-            session.save(update_fields=['other_params'])
-        logger.info("[usage] title call session %s after update: %s", session_id, totals)
-    except Exception as e:
-        logger.error("[usage] failed to track title usage for session %s: %s", session_id, e)
 
 
 @shared_task
@@ -70,6 +36,10 @@ def generate_session_title(session_id, language='en'):
         .values("receiver", "receiver__id", "translated_message", "message", "status", "created_at")
     )
     messages = get_guided_chat(company_bot=company_bot, company_chats=company_chats)
+    # The task runs after the bot's last reply. Models without assistant prefill (Haiku 5.5)
+    # reject a conversation that ends with an assistant turn; the title comes from user messages only.
+    while messages and messages[-1].get('role') == LLM_ROLE_ASSISTANT:
+        messages.pop()
 
     tools = company_bot.tool_context
     if tools and isinstance(tools, str):
@@ -92,13 +62,14 @@ def generate_session_title(session_id, language='en'):
         params=build_gateway_params(company_bot),
         tools=tools or None,
         tool_choice=tool_choice,
+        metadata=build_call_metadata(session_id, company_bot, 'title', language=language),
     )
 
     if not response:
         logger.error("LLM gateway returned no response for title generation, session %s", session_id)
         return
 
-    _track_usage(session_id, response)
+    track_session_usage(session_id, response, 'title')
 
     try:
         import json as _json

@@ -1,7 +1,13 @@
 import logging
 import os
+import re
 
 import requests
+from django.conf import settings
+
+from chatbot.constants.constants import (
+    OPENROUTER_WEB_SEARCH_TOOL_NAME, WEB_SEARCH_ENGINES_UNKNOWN_NAME, WEB_SEARCH_TOOL_NAME,
+)
 
 logger = logging.getLogger('django')
 
@@ -10,12 +16,88 @@ _API_KEY = os.getenv('LLM_GATEWAY_API_KEY', '')
 _TENANT_ID = os.getenv('LLM_GATEWAY_TENANT_ID', '')
 
 
+# Claude 5.x models with thinking on reject sampling fields such as temperature (T31).
+# Matches both 'claude-haiku-5-5' and the OpenRouter slug 'anthropic/claude-haiku-5.5'.
+_NO_SAMPLING_MODEL = re.compile(r'claude-(?:haiku|sonnet|opus|fable)-5[.-]')
+
+
+def model_rejects_sampling_params(model) -> bool:
+    return bool(model) and bool(_NO_SAMPLING_MODEL.search(model))
+
+
+RAW_WEB_SEARCH_PROVIDERS = ('anthropic', 'openrouter')
+
+
+def web_search_budget(company_bot) -> int:
+    """Searches allowed in one turn (all calls together): the bot's override, else the setting."""
+    cfg = (company_bot.other_params or {}).get('web_search') or {}
+    budget = cfg.get('max_uses')
+    return settings.WEB_SEARCH_MAX_USES_PER_TURN if budget is None else int(budget)
+
+
+def build_web_search_tool(company_bot, provider, max_uses) -> dict | None:
+    """T28: the web search tool for one call, or None when no searches are left in the turn.
+
+    anthropic: the raw Anthropic server tool. openrouter: its `openrouter:web_search` server
+    tool (engine from the setting). `max_uses` is per request, so the caller passes what is left.
+    """
+    if max_uses <= 0:
+        return None
+    cfg = (company_bot.other_params or {}).get('web_search') or {}
+    location = cfg.get('user_location') or {
+        'type': 'approximate', 'country': settings.WEB_SEARCH_COUNTRY, 'timezone': settings.WEB_SEARCH_TIMEZONE,
+    }
+    allowed = cfg.get('allowed_domains')
+    excluded = cfg.get('excluded_domains')
+    if provider == 'openrouter':
+        parameters = {
+            'engine': cfg.get('engine') or settings.WEB_SEARCH_ENGINE_OPENROUTER,
+            'max_uses': max_uses,
+            'user_location': location,
+        }
+        if allowed:
+            parameters['allowed_domains'] = allowed
+        if excluded:
+            parameters['excluded_domains'] = excluded
+        return {'type': 'openrouter:web_search', 'parameters': parameters}
+    tool = {'type': 'web_search_20250305', 'name': 'web_search', 'max_uses': max_uses, 'user_location': location}
+    if allowed:
+        tool['allowed_domains'] = allowed
+    if excluded:
+        tool['blocked_domains'] = excluded  # Anthropic's name for excluded_domains
+    return tool
+
+
+def web_search_tool_name(company_bot, provider=None) -> str | None:
+    """The name the model sees for the web search tool build_web_search_tool adds, or None when not known.
+
+    anthropic: Anthropic's own `web_search`. openrouter: `openrouter_web_search` for a non-native engine
+    (e.g. exa); with the native or auto engine OpenRouter may pass the provider's own tool, so the name is
+    not known. Other providers get no tool. `provider` is the bot's effective provider when the caller has
+    it already (get_effective_provider_model).
+    """
+    if provider is None:
+        provider = get_effective_provider_model(company_bot)[0]
+    if provider == 'anthropic':
+        return WEB_SEARCH_TOOL_NAME
+    if provider == 'openrouter':
+        cfg = (company_bot.other_params or {}).get('web_search') or {}
+        engine = cfg.get('engine') or settings.WEB_SEARCH_ENGINE_OPENROUTER
+        if engine not in WEB_SEARCH_ENGINES_UNKNOWN_NAME:
+            return OPENROUTER_WEB_SEARCH_TOOL_NAME
+    return None
+
+
 def build_gateway_params(company_bot) -> dict:
     params = {}
     if company_bot.max_token is not None:
         params['max_tokens'] = company_bot.max_token
     if company_bot.bot_temperature is not None:
-        params['temperature'] = company_bot.bot_temperature
+        _, model = get_effective_provider_model(company_bot)
+        if model_rejects_sampling_params(model):
+            logger.warning(f'[gateway] bot_temperature ignored: {model} does not accept temperature')
+        else:
+            params['temperature'] = company_bot.bot_temperature
     if company_bot.connect_timeout is not None:
         params['connect_timeout'] = company_bot.connect_timeout
     if company_bot.read_timeout is not None:
@@ -25,6 +107,11 @@ def build_gateway_params(company_bot) -> dict:
         params['stop'] = other['stop']
     if other.get('seed') is not None:
         params['seed'] = other['seed']
+    # Haiku 5.5: e.g. {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+    if other.get('thinking') is not None:
+        params['thinking'] = other['thinking']
+    if other.get('output_config') is not None:
+        params['output_config'] = other['output_config']
     provider_options = other.get('provider_options')
     if provider_options is None and company_bot.gateway_provider == 'openrouter' and company_bot.gateway_sub_provider:
         # No explicit provider_options override — derive one from gateway_sub_provider so
@@ -37,7 +124,9 @@ def build_gateway_params(company_bot) -> dict:
         }
     if provider_options is not None:
         params['provider_options'] = provider_options
-    if getattr(company_bot, 'enable_web_search', False):
+    # T28: anthropic and openrouter get web search as a tool (build_web_search_tool), not as a param.
+    if getattr(company_bot, 'enable_web_search', False) \
+            and getattr(company_bot, 'gateway_provider', None) not in RAW_WEB_SEARCH_PROVIDERS:
         params['web_search_options'] = {
             'search_context_size': company_bot.web_search_context_size or 'medium'
         }
@@ -182,9 +271,27 @@ def get_cache_options() -> dict | None:
     return None
 
 
+def build_call_metadata(
+    session_id, company_bot, call_kind, turn_id=None, language=None, bot_history_id=None,
+) -> dict:
+    """Ids sent as the gateway request `metadata`, saved on its ledger row (T04).
+
+    Ids only, never message text. The gateway's `metadata` field is optional and it
+    keeps only allow-listed keys, so callers that send none still work.
+    """
+    return {
+        'session_id': str(session_id) if session_id is not None else None,
+        'bot_id': getattr(company_bot, 'id', None),
+        'bot_history_id': bot_history_id,  # prompt version (T05)
+        'turn_id': turn_id,
+        'call_kind': call_kind,  # answer | tool | retry | title
+        'language': language,
+    }
+
+
 def call_llm_gateway(
     messages: list, provider: str, model: str, params: dict = None, tools: list = None,
-    tool_choice=None,
+    tool_choice=None, metadata: dict = None,
 ) -> dict | None:
     """
     POST to /v1/chat/ on the LLM gateway service.
@@ -214,6 +321,9 @@ def call_llm_gateway(
 
     if tool_choice is not None:
         payload['tool_choice'] = tool_choice
+
+    if metadata is not None:
+        payload['metadata'] = metadata
 
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=120)

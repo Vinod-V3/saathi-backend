@@ -1,11 +1,16 @@
 from chatbot.models import ChatStatus, CompanyChat, CompanyBotTypeChoices, LLMProvider, Voice, VoiceType
+from chatbot.constants.constants import (
+    EXTRA_CONTENT_KEY, FINISH_REASON_STOP, INITIATED_BY_AI, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_IDS_KEY,
+    MIP_INDICATOR_KEY, MIP_INDICATOR_SESSION_KEY, MIP_INDICATOR_SHOW_KEY, MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
+)
 from chatbot.models.company_models import CompanyStateMachine
 from chatbot.services.response_handlers.base_response_handler import BaseResponseHandler, channel_layer
 from asgiref.sync import async_to_sync
 from chatbot.utils.shiksha_chaupal.date_utils import handle_date_prompt
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
-from chatbot.celery_tasks.handle_message import translate_and_send_message
+from chatbot.celery_tasks.handle_message import send_bot_message, translate_and_send_message, translate_bot_message
 from chatbot.utils.audio_provider_utils import text_translate_provider
+from functools import lru_cache
 import logging
 import json
 import os
@@ -20,6 +25,24 @@ try:
 except re.error as e:
     logger.error('[onboarding_profile] invalid ELEVATE_PROFILE_VALUE_REGEX — validation disabled: %s', e)
     ELEVATE_PROFILE_VALUE_REGEX = None
+
+
+def _translate_saved_text(message, language, voice_provider):
+    response = text_translate_provider(
+        voice_provider=voice_provider, message_body=message,
+        target_language=language, source_language='en',
+    )
+    content = response.get('content') if isinstance(response, dict) else None
+    if (not isinstance(response, dict) or response.get('status') != 200
+            or not isinstance(content, str) or not content.strip()):
+        raise ValueError('Saved message translation failed')
+    return content
+
+
+@lru_cache(maxsize=128)
+def _translate_handoff_placeholder(language, voice_provider):
+    """Cache successful fixed text only, per language and Voice configuration."""
+    return _translate_saved_text('Understood.', language, voice_provider)
 
 
 class CommonResponseHandler(BaseResponseHandler):
@@ -84,7 +107,8 @@ class CommonResponseHandler(BaseResponseHandler):
 
             self.save_message(
                 session_id=session_id, profile_id=profile_id, message=bot_question, chunks=None,
-                status=ChatStatus.IN_PROGRESS, translated_message=translated_message, stage=stage
+                status=ChatStatus.IN_PROGRESS, translated_message=translated_message, stage=stage,
+                bot_history_id=kwargs.get('bot_history_id'),
             )
 
             return bot_question
@@ -143,7 +167,8 @@ class CommonResponseHandler(BaseResponseHandler):
                 'message_type': 'question',
                 'operation_type': 'non_llm',
                 'source': 'database'
-            }
+            },
+            bot_history_id=kwargs.get('bot_history_id'),
         )
         
         logger.info(f"Sent NON_LLM bot question from DB for state: {state_machine.name}")
@@ -225,12 +250,7 @@ class CommonResponseHandler(BaseResponseHandler):
         return is_function_call
 
     def process_response(self, response, chat_session, chunks, streaming_completed=False, **kwargs):
-        """Process common response with retry logic for short responses"""
-        print(f"DEBUG: Starting process_response with response type: {type(response)}")
-        print(f"DEBUG: Response preview: {str(response)[:200]}...")
-        print(f"DEBUG: kwargs keys: {list(kwargs.keys())}")
-        print(f"DEBUG: streaming_completed in kwargs: {'streaming_completed' in kwargs}")
-        print(f"DEBUG: streaming_completed value: {kwargs.get('streaming_completed', 'NOT SET')}")
+        """Process a common response. A short reply is sent as it is: no word-count retry (T07)."""
 
         # Route non-state-machine function calls to the appropriate handler.
         _freeflow_action_tools = {'download_file'}
@@ -244,9 +264,6 @@ class CommonResponseHandler(BaseResponseHandler):
                 return self._handle_json_tool_response(response, chat_session, chunks, **kwargs)
             elif fc_name in _profile_tools:
                 return self._handle_profile_tool_response(response, chat_session, chunks, **kwargs)
-
-        retry_attempt = kwargs.get('retry_attempt', 0)
-        print(f"DEBUG: Current retry attempt: {retry_attempt}")
 
         skip_llm_call = kwargs.get('skip_llm', False)
         send_bot_question = kwargs.get('send_bot_question', False)
@@ -276,54 +293,7 @@ class CommonResponseHandler(BaseResponseHandler):
             print(f"DEBUG: expected_output_response: '{expected_output_response}'")
             print(f"DEBUG: reason_text: '{reason_text}'")
 
-            if not is_function_call and retry_attempt < self.max_retry_attempts:
-                response_to_check = expected_output_response if expected_output_response is not None else response
-
-                if self._is_response_too_short(response_to_check):
-                    logger.info(
-                        f"Response too short, retrying LLM call (attempt {retry_attempt + 1}/{self.max_retry_attempts})")
-                    print(
-                        f"DEBUG: Response too short, retrying LLM call (attempt {retry_attempt + 1}/{self.max_retry_attempts})")
-
-                    kwargs['retry_attempt'] = retry_attempt + 1
-
-                    try:
-                        result = self.get_llm_response(**kwargs)
-
-                        if isinstance(result, tuple):
-                            new_response, extra_content, finish_reason = result
-                        else:
-                            new_response = result
-                            finish_reason = None
-
-                        if new_response:
-                            logger.info("Successfully got new response from LLM on retry")
-                            print("DEBUG: Successfully got new response from LLM on retry")
-
-                            return self.process_response(
-                                new_response, chat_session, chunks,
-                                streaming_completed=streaming_completed,
-                                **kwargs
-                            )
-                        else:
-                            logger.info("LLM returned None on retry, will use error message")
-                            print("DEBUG: LLM returned None on retry, will use error message")
-                            kwargs['use_error_message'] = True
-
-                    except Exception as e:
-                        logger.error(f"Error during LLM retry: {e}")
-                        print(f"DEBUG: Error during LLM retry: {e}")
-                        kwargs['use_error_message'] = True
-
-            if not is_function_call and retry_attempt >= self.max_retry_attempts:
-                response_to_check = expected_output_response if expected_output_response is not None else response
-                if self._is_response_too_short(response_to_check):
-                    logger.info("Exhausted all retries, response still too short, will use error message")
-                    print("DEBUG: Exhausted all retries, response still too short, will use error message")
-                    kwargs['use_error_message'] = True
-
         company_bot = kwargs['company_bot']
-        language = kwargs['language']
 
         forward_kwargs = kwargs.copy()
 
@@ -331,14 +301,6 @@ class CommonResponseHandler(BaseResponseHandler):
         forward_kwargs['skip_next_stage'] = kwargs.get('skip_next_stage', False)
         forward_kwargs['target_stage'] = kwargs.get('target_stage', False)
         forward_kwargs['skip_next_stage_preprocessing'] = kwargs.get('skip_next_stage_preprocessing', False)
-
-        if kwargs.get('use_error_message', False) and not is_function_call:
-            error_message, is_vernacular = self.get_error_message(company_bot, language)
-            logger.info(f"Using error message: {error_message}")
-            print(f"DEBUG: Using error message: {error_message}")
-            expected_output_response = error_message
-            response = error_message
-            kwargs['is_bot_vernacular_message'] = is_vernacular
 
         # Handle function calls for STATE_MACHINE bots
         if is_function_call and company_bot and company_bot.bot_type == CompanyBotTypeChoices.STATE_MACHINE:
@@ -686,7 +648,7 @@ class CommonResponseHandler(BaseResponseHandler):
         self.save_message(
             session_id=session_id, profile_id=profile_id, message=bot_question, chunks=chunks,
             status=chat_status, translated_message=translated_message, stage=stage,
-            other_params=other_params
+            other_params=other_params, bot_history_id=kwargs.get('bot_history_id'),
         )
 
         return response
@@ -743,10 +705,23 @@ class CommonResponseHandler(BaseResponseHandler):
         else:
             message_to_save = "Understood."
 
+        if message_to_save != response and translated_message is None and language != 'en':
+            try:
+                voice_provider = Voice.objects.filter(
+                    company_bot=company_bot, type=VoiceType.TextToText, language=language,
+                ).first()
+                if voice_provider:
+                    if message_to_save == 'Understood.':
+                        translated_message = _translate_handoff_placeholder(language, voice_provider)
+                    else:
+                        translated_message = _translate_saved_text(message_to_save, language, voice_provider)
+            except Exception:
+                logger.warning('Saved hand-off translation failed; keeping original text')
+
         self.save_message(
             session_id=session_id, profile_id=profile_id, message=message_to_save, chunks=chunks,
             status=ChatStatus.IN_PROGRESS, translated_message=translated_message, stage=stage,
-            other_params=other_params if other_params else None
+            other_params=other_params if other_params else None, bot_history_id=kwargs.get('bot_history_id'),
         )
 
         return response
@@ -893,6 +868,7 @@ class CommonResponseHandler(BaseResponseHandler):
 
             if channel_name:
                 field_map = {
+                    'name': 'name',
                     'role': 'designation',
                     'school_name': 'org_associated',
                     'district': 'district',
@@ -1004,6 +980,98 @@ class CommonResponseHandler(BaseResponseHandler):
 
         return translated
 
+    def _save_mip_if_complete(self, *, arguments, chat_session, company_bot, profile_id, flow_name,
+                              session_id, language, pdf_url, docx_url):
+        """
+        Save the MIP for a complete plan download (BE-03a) and work out the
+        start-date question. Returns None when no MIP was created (knowledge
+        download, partial plan, a file missing, or the chat's MIP limit reached),
+        else a MipFollowup(mip, question=(message, chips) or None, extra={...}).
+        """
+        from chatbot.models.company_models import Flow
+        from chatbot.services.mip.creation import (
+            MipFollowup, build_mip_content, create_mip_from_download, get_start_date_question, is_mip_download,
+        )
+
+        if not is_mip_download(arguments):
+            return None
+        if not pdf_url or not docx_url:
+            logger.info('[mip] MIP download without both files (pdf=%s, docx=%s); MIP not saved',
+                        bool(pdf_url), bool(docx_url))
+            return None
+        content, reason = build_mip_content(arguments)
+        if content is None:
+            logger.info('[mip] plan not complete (%s); MIP not saved', reason)
+            return None
+
+        mip = create_mip_from_download(
+            chat_session=chat_session, profile_id=profile_id, company_bot=company_bot,
+            content=content, files={MIP_FILE_PDF: pdf_url, MIP_FILE_DOCX: docx_url}, language=language,
+        )
+        if mip is None:
+            return None
+
+        flow = Flow.objects.filter(flow_route=flow_name).first() if flow_name else None
+        question = get_start_date_question(flow, mip.title)
+        if question is None:
+            logger.error('[mip] no active ASK_START_DATE rule for flow %r; MIP %s created without the '
+                         'start-date question (run the sync_saathi_bot script)', flow_name, mip.pk)
+        return MipFollowup(
+            mip=mip,
+            question=question,
+            extra={
+                MIP_IDS_KEY: [mip.pk],
+                MIP_INDICATOR_KEY: {MIP_INDICATOR_SESSION_KEY: session_id, MIP_INDICATOR_SHOW_KEY: True},
+            },
+        )
+
+    def _send_mip_start_date_question(self, mip_followup, *, chat_session, company_bot, session_id,
+                                      channel_name, language, profile_id):
+        """
+        Save, then send, the start-date question as its own bot message, after the download message.
+
+        Nothing asks the start-date question again later, so it is saved before the live send: the chat
+        shows saved messages when it is opened, so a failed send still leaves the question, its MIP and
+        its indicator in the chat. Translating, saving and sending each fail on their own, without
+        stopping the next step.
+        """
+        from chatbot.services.mip.check_in_messages import check_in_extra_content
+
+        message, chips = mip_followup.question
+        mip_pk = mip_followup.mip.pk
+        # Saved as an ASK_START_DATE check-in, so the later asks see it (check_in_messages.previous_check_ins).
+        extra_content = {**check_in_extra_content(mip_followup.mip, MIP_RULE_ASK_START_DATE, chips),
+                         **mip_followup.extra}
+
+        translated_message = None
+        try:
+            translated_message, extra_content = translate_bot_message(message, language, company_bot, extra_content)
+        except Exception:
+            logger.exception('[mip] translating the start-date question for MIP %s failed; '
+                             'saving and sending it in English', mip_pk)
+
+        try:
+            save_in_company_db(
+                session_id=session_id,
+                profile_id=profile_id,
+                initiated_by=INITIATED_BY_AI,
+                message=message,
+                chunks=None,
+                status=ChatStatus.IN_PROGRESS,
+                translated_message=translated_message,
+                stage=None,
+                other_params={EXTRA_CONTENT_KEY: extra_content},
+            )
+        except Exception:
+            logger.exception('[mip] saving the start-date question for MIP %s failed', mip_pk)
+
+        try:
+            send_bot_message(channel_name, translated_message or message, FINISH_REASON_STOP,
+                             chat_session.current_step, extra_content)
+        except Exception:
+            logger.exception('[mip] sending the start-date question for MIP %s failed; '
+                             'the chat shows the saved question when it is opened again', mip_pk)
+
     def _handle_freeflow_function_call(self, response, chat_session, chunks, **kwargs):
         """Handle function calls for FREE_FLOW bots (like download_file)"""
         
@@ -1053,6 +1121,10 @@ class CommonResponseHandler(BaseResponseHandler):
             finalized_sources = (chat_session.other_params or {}).get('finalized_sources') or []
 
             logger.info(f'[download_file] flow_name={flow_name!r} filename={filename!r} sources={len(finalized_sources)}')
+
+            # Keep the LLM's English arguments: the MIP record is saved from these
+            # (the translated copy below only renders the user's PDF/DOCX).
+            original_arguments = dict(arguments) if isinstance(arguments, dict) else {}
 
             # Translate LLM-generated content fields to the user's language
             arguments = self._translate_download_arguments(arguments, language, company_bot)
@@ -1121,6 +1193,18 @@ class CommonResponseHandler(BaseResponseHandler):
 
             logger.info(f'[download_file] pdf_url={pdf_url} docx_url={docx_url}')
 
+            # Save the MIP now that both files exist (BE-03a). A failure here must
+            # never stop the user getting their files.
+            mip_followup = None
+            try:
+                mip_followup = self._save_mip_if_complete(
+                    arguments=original_arguments, chat_session=chat_session, company_bot=company_bot,
+                    profile_id=profile_id, flow_name=flow_name, session_id=session_id,
+                    language=language, pdf_url=pdf_url, docx_url=docx_url,
+                )
+            except Exception:
+                logger.exception('[download_file] saving the MIP failed; sending the download as usual')
+
             _raw_filename = pdf_result.get('file_name') or docx_result.get('file_name')
             display_filename = translated_filename if _raw_filename else None
 
@@ -1138,6 +1222,14 @@ class CommonResponseHandler(BaseResponseHandler):
             else:
                 bot_message = arguments.get('bot_message', f"Your file '{filename}' is ready to download.")
                 extra_content_to_send = {'download': download}
+                if mip_followup:
+                    # The MIP and the chat's red dot go on the download message too, so they
+                    # don't depend on the start-date question being delivered.
+                    extra_content_to_send.update(mip_followup.extra)
+                    if mip_followup.question:
+                        # The start-date question follows as its own message, so the
+                        # download message is only the fixed confirmation.
+                        bot_message = MIP_READY_MESSAGE
 
             preamble_already_sent = (kwargs.get('llm_extra_content') or {}).get('_text_streamed_to_ws', False)
             if preamble_already_sent:
@@ -1166,7 +1258,14 @@ class CommonResponseHandler(BaseResponseHandler):
                 translated_message=translated_message,
                 stage=None,
                 other_params={'extra_content': extra_content_to_send} if extra_content_to_send else None,
+                bot_history_id=kwargs.get('bot_history_id'),
             )
+
+            if mip_followup and mip_followup.question:
+                self._send_mip_start_date_question(
+                    mip_followup, chat_session=chat_session, company_bot=company_bot, session_id=session_id,
+                    channel_name=channel_name, language=language, profile_id=profile_id,
+                )
 
             return bot_message
         else:
