@@ -12,6 +12,7 @@ from chatbot.models import ChatSession, BotVernacular, SessionFlowName
 from chatbot.models.company_models import CompanyChat, CompanyChatFeedback, Flow
 from chatbot.serializer.base_serializer import ChatSessionSerializer
 from chatbot.services.chat_bot_access import chat_bots
+from chatbot.services.mip.indicator import annotate_mip_tag
 from chatbot.serializer.company_serializer import (
     CompanyBotSerializer, BotVernacularSerializer,
     FlowLanguagesSerializer, FlowConnectionInfoSerializer
@@ -127,7 +128,8 @@ class OwnedSessionMixin(OwnerOnlyMixin):
     serializer_class = ChatSessionSerializer
 
     def get_queryset(self):
-        return _annotate_first_user_message(self.owned_sessions())
+        # mip_tag: the chat's MIP tag in the sidebar (services/mip/indicator.py).
+        return annotate_mip_tag(_annotate_first_user_message(self.owned_sessions()))
 
 
 class ChatSessionListCreateView(OwnedSessionMixin, generics.ListAPIView):

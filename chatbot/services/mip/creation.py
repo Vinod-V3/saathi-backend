@@ -56,7 +56,7 @@ class MipFollowup(NamedTuple):
     """What the download handler sends after it saved a MIP."""
     mip: Mip
     question: tuple | None   # (message, chips) of the start-date question; None without an ASK_START_DATE rule
-    extra: dict              # extra_content that switches the chat's MIP indicator on
+    extra: dict              # extra_content that sets the chat's MIP tag in the sidebar
 
 
 def is_mip_download(arguments):

@@ -1,7 +1,7 @@
 from chatbot.models import ChatStatus, CompanyChat, CompanyBotTypeChoices, LLMProvider, Voice, VoiceType
 from chatbot.constants.constants import (
     EXTRA_CONTENT_KEY, FINISH_REASON_STOP, INITIATED_BY_AI, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_IDS_KEY,
-    MIP_INDICATOR_KEY, MIP_INDICATOR_SESSION_KEY, MIP_INDICATOR_SHOW_KEY, MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
+    MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
 )
 from chatbot.models.company_models import CompanyStateMachine
 from chatbot.services.response_handlers.base_response_handler import BaseResponseHandler, channel_layer
@@ -992,6 +992,7 @@ class CommonResponseHandler(BaseResponseHandler):
         from chatbot.services.mip.creation import (
             MipFollowup, build_mip_content, create_mip_from_download, get_start_date_question, is_mip_download,
         )
+        from chatbot.services.mip.indicator import mip_indicator_extra, mip_tag
 
         if not is_mip_download(arguments):
             return None
@@ -1021,7 +1022,7 @@ class CommonResponseHandler(BaseResponseHandler):
             question=question,
             extra={
                 MIP_IDS_KEY: [mip.pk],
-                MIP_INDICATOR_KEY: {MIP_INDICATOR_SESSION_KEY: session_id, MIP_INDICATOR_SHOW_KEY: True},
+                **mip_indicator_extra(session_id, mip_tag(mip.status)),
             },
         )
 
@@ -1223,7 +1224,7 @@ class CommonResponseHandler(BaseResponseHandler):
                 bot_message = arguments.get('bot_message', f"Your file '{filename}' is ready to download.")
                 extra_content_to_send = {'download': download}
                 if mip_followup:
-                    # The MIP and the chat's red dot go on the download message too, so they
+                    # The MIP and the chat's MIP tag go on the download message too, so they
                     # don't depend on the start-date question being delivered.
                     extra_content_to_send.update(mip_followup.extra)
                     if mip_followup.question:

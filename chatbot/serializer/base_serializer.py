@@ -1,8 +1,9 @@
 from rest_framework import serializers
-from chatbot.constants.constants import CHAT_SESSION_OWNER_FIELDS
+from chatbot.constants.constants import CHAT_SESSION_OWNER_FIELDS, MIP_LATEST_STATUS_ANNOTATION
 from chatbot.models import ChatSession
 from chatbot.models.profile_models import Profile
 from chatbot.models.company_models import Voice, CompanyChat
+from chatbot.services.mip.indicator import annotated_mip_tag, mip_tag_of
 
 
 class VoiceSerializer(serializers.ModelSerializer):
@@ -14,10 +15,18 @@ class VoiceSerializer(serializers.ModelSerializer):
 class ChatSessionSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(write_only=True)
     company_slug = serializers.CharField(write_only=True)
+    # The chat's MIP tag in the sidebar: GENERATED, IN_PROGRESS, COMPLETED, STORY_GENERATED,
+    # or null for no tag (no MIP, or a closed one). Rule: services/mip/indicator.py mip_tag().
+    mip_tag = serializers.SerializerMethodField()
 
     class Meta:
         model = ChatSession
         fields = '__all__'
+
+    def get_mip_tag(self, instance):
+        if hasattr(instance, MIP_LATEST_STATUS_ANNOTATION):
+            return annotated_mip_tag(instance)
+        return mip_tag_of(instance)
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

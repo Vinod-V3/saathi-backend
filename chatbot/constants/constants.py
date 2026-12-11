@@ -42,9 +42,20 @@ LLM_ROLE_SYSTEM = 'system'           # role of the system prompt
 EXTRA_CONTENT_KEY = 'extra_content'  # CompanyChat.other_params key that holds the extra_content
 QUICK_REPLY_CHIPS_KEY = 'quick_reply_chips'
 MIP_IDS_KEY = 'mip_ids'
-MIP_INDICATOR_KEY = 'mip_indicator'  # the chat's MIP indicator (red dot): {session, show}
+MIP_INDICATOR_KEY = 'mip_indicator'  # the chat's MIP tag in the sidebar: {session, tag}
 MIP_INDICATOR_SESSION_KEY = 'session'
-MIP_INDICATOR_SHOW_KEY = 'show'
+MIP_INDICATOR_TAG_KEY = 'tag'  # one of the MIP_TAG_* values below, or None (no tag)
+
+# The chat's MIP tag in the sidebar (GET /api/chatsession/ mip_tag, and mip_indicator.tag).
+# Which MIP state shows which tag: services/mip/indicator.py mip_tag().
+MIP_TAG_GENERATED = 'GENERATED'
+MIP_TAG_IN_PROGRESS = 'IN_PROGRESS'
+MIP_TAG_COMPLETED = 'COMPLETED'
+MIP_TAG_STORY_GENERATED = 'STORY_GENERATED'
+# Queryset annotations behind mip_tag: the chat's latest MIP, its status and its story's status.
+MIP_LATEST_ID_ANNOTATION = 'latest_mip_id'
+MIP_LATEST_STATUS_ANNOTATION = 'latest_mip_status'
+MIP_LATEST_STORY_STATUS_ANNOTATION = 'latest_mip_story_status'
 
 # ── respond_to_user follow-up (base_response_handler) ───────────────────────
 # CompanyBot.other_params flag: every reply of this bot must end with respond_to_user (chips). A reply that
