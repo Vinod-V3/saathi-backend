@@ -1,15 +1,17 @@
 """
 Save a MIP when its plan is downloaded (Saathi 1.5.0, BE-03a).
 
-Called from CommonResponseHandler._handle_freeflow_function_call right after
-the download_file tool's PDF and DOCX are rendered, i.e. when Saathi sends
-"Your plan is ready to download" with both files, whether or not the user
-then clicks a download button.
+Called from CommonResponseHandler._handle_freeflow_function_call as soon as the
+download_file tool arrives (the user clicked Download), before the PDF and DOCX
+are translated and rendered. The MIP never depends on its files: it is saved
+even when rendering fails (e.g. Gotenberg is down). save_mip_files then adds
+the files that were rendered; a file that failed stays None in MipDetails.files
+until a later download of the plan renders it (redownload_mip finds the MIP).
 
 A MIP is created only when the plan is complete (goal, objective, duration,
 action steps and the success indicators field, which may be an empty list because
 the user can remove every indicator; an absent field means an in-progress
-download, which is not saved), both files exist, the chat belongs to the
+download, which is not saved), the chat belongs to the
 profile (services/session_ownership.py), and the chat is below
 its MIP limit (CompanyBot.other_params.mip.max_per_chat; when the bot sets none,
 settings.MIP_DEFAULT_MAX_PER_CHAT from env MIP_DEFAULT_MAX_PER_CHAT, 1 when unset). The plan
@@ -53,10 +55,11 @@ _LANGUAGE_MAX = MipDetails._meta.get_field('language').max_length
 
 
 class MipFollowup(NamedTuple):
-    """What the download handler sends after it saved a MIP."""
+    """What the download handler sends after it saved a MIP, or found the chat's MIP downloaded again."""
     mip: Mip
     question: tuple | None   # (message, chips) of the start-date question; None without an ASK_START_DATE rule
     extra: dict              # extra_content that sets the chat's MIP tag in the sidebar
+    created: bool = True     # False: the chat's existing MIP, downloaded again (redownload_mip)
 
 
 def is_mip_download(arguments):
@@ -228,19 +231,30 @@ def get_max_per_chat(company_bot):
     return value
 
 
-def create_mip_from_download(*, chat_session, profile_id, company_bot, content, files, language):
+def _mip_files(files=None):
+    """
+    MipDetails.files: the saved dict (other keys kept) with both "pdf" and "docx" keys, as the DB constraint
+    requires. A file not rendered yet is None.
+    """
+    result = dict(files) if isinstance(files, dict) else {}
+    for key in (MIP_FILE_PDF, MIP_FILE_DOCX):
+        result[key] = result.get(key) or None
+    return result
+
+
+def create_mip_from_download(*, chat_session, profile_id, company_bot, content, language, files=None):
     """
     Create the Mip and its MipDetails in one transaction. Returns the Mip, or
     None when the chat is already at its MIP limit or required data is missing.
+
+    Called before the plan's files are rendered, so `files` is usually None: MipDetails.files then
+    starts as {"pdf": None, "docx": None} and save_mip_files adds the rendered links.
     """
     if not chat_session:
         logger.warning('[mip] no chat; MIP not saved')
         return None
     if not profile_id:
         logger.warning('[mip] no profile for chat %s; MIP not saved', chat_session.session)
-        return None
-    if not (files or {}).get(MIP_FILE_PDF) or not (files or {}).get(MIP_FILE_DOCX):
-        logger.info('[mip] PDF or DOCX missing for chat %s; MIP not saved', chat_session.session)
         return None
 
     max_per_chat = get_max_per_chat(company_bot)
@@ -285,7 +299,7 @@ def create_mip_from_download(*, chat_session, profile_id, company_bot, content, 
             duration_days=content['duration_days'],
             action_steps=content['action_steps'],
             success_indicators=content['success_indicators'],
-            files={MIP_FILE_PDF: files[MIP_FILE_PDF], MIP_FILE_DOCX: files[MIP_FILE_DOCX]},
+            files=_mip_files(files),
             language=(language or DEFAULT_LANGUAGE_CODE)[:_LANGUAGE_MAX],
         )
         details._change_reason = MIP_HISTORY_REASON_CREATED
@@ -294,6 +308,46 @@ def create_mip_from_download(*, chat_session, profile_id, company_bot, content, 
     logger.info('[mip] created MIP %s for chat %s (%s days, %s steps, language=%s)',
                 mip.pk, chat_session.session, content['duration_days'], len(content['action_steps']), language)
     return mip
+
+
+def redownload_mip(*, chat_session, profile_id, company_bot):
+    """
+    The MIP that a complete download in a chat already at its MIP limit downloads again: the chat's newest
+    MIP, so the download's files can be saved on it (save_mip_files). None when the profile doesn't own the
+    chat or the chat is below its limit (then the download didn't create a MIP for another reason).
+    """
+    if not chat_session or not profile_id:
+        return None
+    owner_view = ChatSession.objects.only('id', 'profile', 'user_id').filter(pk=chat_session.pk).first()
+    profile = Profile.objects.only('id', 'userid').filter(pk=profile_id).first()
+    if not is_session_owner(owner_view, profile):
+        return None
+    mips = Mip.objects.filter(chat_session_id=chat_session.pk)
+    if mips.count() < get_max_per_chat(company_bot):
+        return None
+    return mips.order_by('-created_at', '-pk').first()
+
+
+def save_mip_files(*, mip_id, pdf_url, docx_url, reason):
+    """
+    Save a download's rendered files on MIP `mip_id` and return its files dict. A rendered file replaces
+    the saved link; a file that failed this time (None) keeps the saved link, so a failed render never
+    removes a working one. Saved, with history reason `reason`, only when a link changed.
+    """
+    with transaction.atomic():
+        details = MipDetails.objects.select_for_update().get(mip_id=mip_id)
+        files = _mip_files(details.files)
+        for key, url in ((MIP_FILE_PDF, pdf_url), (MIP_FILE_DOCX, docx_url)):
+            if url:
+                files[key] = url
+        if files != details.files:
+            details.files = files
+            details._change_reason = reason
+            details.save()
+    missing = [key for key in (MIP_FILE_PDF, MIP_FILE_DOCX) if not files[key]]
+    logger.info('[mip] files of MIP %s: %s', mip_id,
+                f'{", ".join(missing)} not generated yet' if missing else 'pdf and docx saved')
+    return files
 
 
 class _BlankDefault(dict):

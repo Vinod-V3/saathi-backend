@@ -1,8 +1,9 @@
 from chatbot.models import ChatStatus, CompanyChat, CompanyBotTypeChoices, LLMProvider, Voice, VoiceType
 from chatbot.constants.constants import (
-    EXTRA_CONTENT_KEY, FINISH_REASON_STOP, INITIATED_BY_AI, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_IDS_KEY,
-    MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
+    EXTRA_CONTENT_KEY, FINISH_REASON_STOP, INITIATED_BY_AI, MIP_HISTORY_REASON_FILES_SAVED,
+    MIP_HISTORY_REASON_PLAN_FILES, MIP_IDS_KEY, MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
 )
+from chatbot.constants.messages import MSG_MIP_DOWNLOAD_UNAVAILABLE
 from chatbot.models.company_models import CompanyStateMachine
 from chatbot.services.response_handlers.base_response_handler import BaseResponseHandler, channel_layer
 from asgiref.sync import async_to_sync
@@ -981,24 +982,26 @@ class CommonResponseHandler(BaseResponseHandler):
         return translated
 
     def _save_mip_if_complete(self, *, arguments, chat_session, company_bot, profile_id, flow_name,
-                              session_id, language, pdf_url, docx_url):
+                              session_id, language):
         """
-        Save the MIP for a complete plan download (BE-03a) and work out the
-        start-date question. Returns None when no MIP was created (knowledge
-        download, partial plan, a file missing, or the chat's MIP limit reached),
-        else a MipFollowup(mip, question=(message, chips) or None, extra={...}).
+        Save the MIP for a complete plan download (BE-03a) and work out the start-date question.
+        Called before the plan's files are rendered, so the MIP never depends on them; the
+        caller adds the rendered files with creation.save_mip_files.
+
+        Returns None when no MIP was created or found (knowledge download, partial plan, or a
+        chat the profile doesn't own), else a MipFollowup(mip, question=(message, chips) or None,
+        extra={...}, created). In a chat already at its MIP limit, the download is that chat's MIP
+        downloaded again (creation.redownload_mip): created=False and no question, so its new
+        files go on the same MIP and the start-date question is not asked again.
         """
         from chatbot.models.company_models import Flow
         from chatbot.services.mip.creation import (
             MipFollowup, build_mip_content, create_mip_from_download, get_start_date_question, is_mip_download,
+            redownload_mip,
         )
         from chatbot.services.mip.indicator import mip_indicator_extra, mip_tag
 
         if not is_mip_download(arguments):
-            return None
-        if not pdf_url or not docx_url:
-            logger.info('[mip] MIP download without both files (pdf=%s, docx=%s); MIP not saved',
-                        bool(pdf_url), bool(docx_url))
             return None
         content, reason = build_mip_content(arguments)
         if content is None:
@@ -1007,10 +1010,19 @@ class CommonResponseHandler(BaseResponseHandler):
 
         mip = create_mip_from_download(
             chat_session=chat_session, profile_id=profile_id, company_bot=company_bot,
-            content=content, files={MIP_FILE_PDF: pdf_url, MIP_FILE_DOCX: docx_url}, language=language,
+            content=content, language=language,
         )
         if mip is None:
-            return None
+            mip = redownload_mip(chat_session=chat_session, profile_id=profile_id, company_bot=company_bot)
+            if mip is None:
+                return None
+            logger.info('[mip] plan of MIP %s downloaded again; its new files are saved on it', mip.pk)
+            return MipFollowup(
+                mip=mip,
+                question=None,
+                extra={MIP_IDS_KEY: [mip.pk], **mip_indicator_extra(session_id, mip_tag(mip.status))},
+                created=False,
+            )
 
         flow = Flow.objects.filter(flow_route=flow_name).first() if flow_name else None
         question = get_start_date_question(flow, mip.title)
@@ -1106,6 +1118,7 @@ class CommonResponseHandler(BaseResponseHandler):
         # Handle download_file function
         if function_name == 'download_file':
             from chatbot.models.chat_models import ChatSession as _ChatSession
+            from chatbot.services.mip.creation import save_mip_files
             from chatbot.utils.media_preview.media_creation import render_template_to_pdf, render_docx_from_template
             # create_docx_from_args (hardcoded python-docx generation, no admin template) is kept
             # in media_creation.py for reference but intentionally no longer used here - DOCX now
@@ -1126,6 +1139,19 @@ class CommonResponseHandler(BaseResponseHandler):
             # Keep the LLM's English arguments: the MIP record is saved from these
             # (the translated copy below only renders the user's PDF/DOCX).
             original_arguments = dict(arguments) if isinstance(arguments, dict) else {}
+
+            # Save the MIP now, when the user clicked Download, before the files are translated and
+            # rendered: the MIP must not depend on its files (Gotenberg down, upload failed). The
+            # rendered files are added to it below. A failure here must never stop the user getting
+            # their files.
+            mip_followup = None
+            try:
+                mip_followup = self._save_mip_if_complete(
+                    arguments=original_arguments, chat_session=chat_session, company_bot=company_bot,
+                    profile_id=profile_id, flow_name=flow_name, session_id=session_id, language=language,
+                )
+            except Exception:
+                logger.exception('[download_file] saving the MIP failed; sending the download as usual')
 
             # Translate LLM-generated content fields to the user's language
             arguments = self._translate_download_arguments(arguments, language, company_bot)
@@ -1194,17 +1220,21 @@ class CommonResponseHandler(BaseResponseHandler):
 
             logger.info(f'[download_file] pdf_url={pdf_url} docx_url={docx_url}')
 
-            # Save the MIP now that both files exist (BE-03a). A failure here must
-            # never stop the user getting their files.
-            mip_followup = None
-            try:
-                mip_followup = self._save_mip_if_complete(
-                    arguments=original_arguments, chat_session=chat_session, company_bot=company_bot,
-                    profile_id=profile_id, flow_name=flow_name, session_id=session_id,
-                    language=language, pdf_url=pdf_url, docx_url=docx_url,
-                )
-            except Exception:
-                logger.exception('[download_file] saving the MIP failed; sending the download as usual')
+            # Add the rendered files to the MIP. A file that failed stays missing on a new MIP, and
+            # keeps its earlier link on a MIP downloaded again. The user is not told which file is
+            # missing (see the message below); a later download adds it.
+            if mip_followup:
+                try:
+                    save_mip_files(
+                        mip_id=mip_followup.mip.pk, pdf_url=pdf_url, docx_url=docx_url,
+                        reason=(MIP_HISTORY_REASON_FILES_SAVED if mip_followup.created
+                                else MIP_HISTORY_REASON_PLAN_FILES),
+                    )
+                except Exception:
+                    logger.exception('[download_file] saving the files of MIP %s failed', mip_followup.mip.pk)
+                if not (pdf_url and docx_url):
+                    logger.warning('[download_file] MIP %s is saved without all its files (pdf=%s, docx=%s); '
+                                   'a later download adds them', mip_followup.mip.pk, bool(pdf_url), bool(docx_url))
 
             _raw_filename = pdf_result.get('file_name') or docx_result.get('file_name')
             display_filename = translated_filename if _raw_filename else None
@@ -1217,20 +1247,22 @@ class CommonResponseHandler(BaseResponseHandler):
             if display_filename:
                 download['file_name'] = display_filename
 
-            if not download:
+            if mip_followup:
+                # A MIP download (new MIP or the chat's MIP downloaded again) gets the fixed confirmation
+                # with whatever files rendered, without saying which one failed; with no file at all, a
+                # "try again later" message. Either way the MIP is saved, and a new MIP's start-date
+                # question follows as its own message.
+                bot_message = MIP_READY_MESSAGE if (pdf_url or docx_url) else MSG_MIP_DOWNLOAD_UNAVAILABLE
+                # The MIP and the chat's MIP tag go on the message too, so they don't depend on the
+                # files or on the start-date question being delivered.
+                extra_content_to_send = {'download': download} if download else {}
+                extra_content_to_send.update(mip_followup.extra)
+            elif not download:
                 bot_message, _ = self.get_error_message(company_bot, language)
                 extra_content_to_send = {}
             else:
                 bot_message = arguments.get('bot_message', f"Your file '{filename}' is ready to download.")
                 extra_content_to_send = {'download': download}
-                if mip_followup:
-                    # The MIP and the chat's MIP tag go on the download message too, so they
-                    # don't depend on the start-date question being delivered.
-                    extra_content_to_send.update(mip_followup.extra)
-                    if mip_followup.question:
-                        # The start-date question follows as its own message, so the
-                        # download message is only the fixed confirmation.
-                        bot_message = MIP_READY_MESSAGE
 
             preamble_already_sent = (kwargs.get('llm_extra_content') or {}).get('_text_streamed_to_ws', False)
             if preamble_already_sent:

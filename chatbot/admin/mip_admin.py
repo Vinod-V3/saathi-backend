@@ -42,8 +42,8 @@ from chatbot.constants.constants import (
     MIP_STORY_ELEMENT_TEXT,
 )
 from chatbot.constants.messages import (
-    ADMIN_MSG_MIP_RULE_BROKEN_PLACEHOLDER, ADMIN_MSG_MIP_RULE_CHIPS, ADMIN_MSG_MIP_RULE_DAY_OFFSETS,
-    ADMIN_MSG_MIP_RULE_SYNC_NOTE, ADMIN_MSG_MIP_RULE_UNKNOWN_PLACEHOLDER,
+    ADMIN_MSG_MIP_FILE_NOT_GENERATED, ADMIN_MSG_MIP_RULE_BROKEN_PLACEHOLDER, ADMIN_MSG_MIP_RULE_CHIPS,
+    ADMIN_MSG_MIP_RULE_DAY_OFFSETS, ADMIN_MSG_MIP_RULE_SYNC_NOTE, ADMIN_MSG_MIP_RULE_UNKNOWN_PLACEHOLDER,
 )
 from chatbot.filter.custom_date_from_filter import CustomAdvanceDateFilter
 from chatbot.filter.mip_filters import (
@@ -79,7 +79,10 @@ def _admin_link(obj, label=None):
 
 
 def _file_links(files):
-    """{"pdf": url, "docx": url} as links; a value that isn't an http(s) URL is shown as text."""
+    """
+    {"pdf": url, "docx": url} as links; an empty value (a file not rendered yet) is shown as "not generated",
+    and a value that isn't an http(s) URL as text.
+    """
     if not isinstance(files, dict) or not files:
         return None
     parts = []
@@ -87,6 +90,8 @@ def _file_links(files):
         if isinstance(url, str) and url.startswith(ADMIN_SAFE_LINK_PREFIXES):
             parts.append(format_html('<a href="{}" target="_blank" rel="noopener noreferrer">{}</a>',
                                      url, str(name).upper()))
+        elif not url:
+            parts.append(format_html('{}: {}', str(name).upper(), ADMIN_MSG_MIP_FILE_NOT_GENERATED))
         else:
             parts.append(format_html('{}: {}', str(name).upper(), url))
     return format_html_join(' · ', '{}', ((part,) for part in parts))
@@ -394,8 +399,8 @@ class MipAdmin(MipCompanyScopeMixin, SuperuserEditMixin, HistoryLinkColumnMixin,
         'plan_objective': lambda mip: _related(mip, 'details', 'objective') or '',
         'plan_duration_days': lambda mip: _related(mip, 'details', 'duration_days') or '',
         'plan_language': lambda mip: _related(mip, 'details', 'language') or '',
-        'plan_pdf': lambda mip: (_related(mip, 'details', 'files') or {}).get(MIP_FILE_PDF, ''),
-        'plan_docx': lambda mip: (_related(mip, 'details', 'files') or {}).get(MIP_FILE_DOCX, ''),
+        'plan_pdf': lambda mip: (_related(mip, 'details', 'files') or {}).get(MIP_FILE_PDF) or '',
+        'plan_docx': lambda mip: (_related(mip, 'details', 'files') or {}).get(MIP_FILE_DOCX) or '',
         'story_status': lambda mip: _related(mip, 'story', 'status') or '',
         'story_provider': lambda mip: _related(mip, 'story', 'provider') or '',
         'story_generated_at': lambda mip: _naive_local(_related(mip, 'story', 'generated_at')),

@@ -132,7 +132,8 @@ class MipCheckInRule(models.Model):
 class Mip(models.Model):
     """
     One row per generated MIP: identity + tracking state (design 4.3).
-    Created only when the plan is complete and both PDF and DOCX were rendered.
+    Created when a complete plan is downloaded, before its PDF and DOCX are rendered, so a
+    failed render never stops it; MipDetails.files gets each file once it is rendered.
     `id` is the MIP ID used in every API, the Mitra redirect and by Mitra.
     """
     profile = models.ForeignKey(
